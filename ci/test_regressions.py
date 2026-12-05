@@ -62,5 +62,66 @@ class GateTests(unittest.TestCase):
                 self.assertEqual("paused=true" in output.read_text(), expected)
 
 
+class ReadReqTests(unittest.TestCase):
+    """The pin shapes that broke two consecutive builds, in one table.
+
+    `psutil` and `primp` both failed the same way: the build script hardcoded
+    or grepped for one shape of a pin that upstream had since changed. These
+    cases are the shapes actually served, so a future refactor that
+    re-introduces literal matching fails here instead of in CI.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("readreq", ROOT / "read-req.py")
+        cls.readreq = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.readreq)
+
+    def req(self, deps, want="psutil", env=None):
+        return self.readreq.applicable(
+            {"dependencies": deps}, want,
+            env or {"sys_platform": "android", "python_version": "3.14"})
+
+    def test_bare_pin(self):
+        self.assertEqual(str(self.req(["psutil==7.2.2"]).specifier), "==7.2.2")
+
+    def test_marker_gated_pin_is_skipped_when_marker_fails(self):
+        deps = ["psutil==7.2.2; sys_platform == 'linux'"]
+        self.assertIsNone(self.req(deps))
+
+    def test_marker_gated_pin_is_taken_when_marker_matches(self):
+        deps = ["psutil==7.2.2; sys_platform == 'android' and python_version >= '3.14'"]
+        self.assertEqual(str(self.req(deps).specifier), "==7.2.2")
+
+    def test_git_source_pin(self):
+        deps = ["psutil @ git+https://github.com/giampaolo/psutil.git@380bd2b"
+                " ; sys_platform == 'android'"]
+        self.assertEqual(self.req(deps).url,
+                         "git+https://github.com/giampaolo/psutil.git@380bd2b")
+
+    def test_gated_and_source_pins_side_by_side(self):
+        # v0.21.6+ upstream shape: the two branches must never both match, and
+        # android must land on the source pin.
+        deps = [
+            "psutil==7.2.2; sys_platform != 'android' and python_version >= '3.14'",
+            "psutil @ git+https://github.com/giampaolo/psutil.git@abc123"
+            " ; sys_platform == 'android' and python_version >= '3.14'",
+        ]
+        self.assertEqual(self.req(deps).url, "git+https://github.com/giampaolo/psutil.git@abc123")
+        self.assertEqual(
+            str(self.req(deps, env={"sys_platform": "linux", "python_version": "3.14"}).specifier),
+            "==7.2.2")
+
+    def test_extra_dependencies_are_searched(self):
+        # browser-harness and primp live in extras, not core dependencies.
+        project = {"dependencies": [], "optional-dependencies": {"web": ["ddgs==9.16.0"]}}
+        req = self.readreq.applicable(
+            project, "ddgs", {"sys_platform": "android", "python_version": "3.14"})
+        self.assertEqual(str(req.specifier), "==9.16.0")
+
+    def test_missing_requirement_is_none(self):
+        self.assertIsNone(self.req(["psutil==7.2.2"], want="primp"))
+
+
 if __name__ == "__main__":
     unittest.main()

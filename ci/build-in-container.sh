@@ -144,38 +144,14 @@ mkdir -p "$WHEELS"
 #   "psutil @ git+https://github.com/giampaolo/psutil.git@<sha> ; sys_platform == 'android' ..."
 # A literal grep for `"psutil==X.Y.Z"` only ever matched the first one, which
 # is why the build died with "could not parse psutil== pin" the day markers
-# landed. Instead, read the requirement the way pip does — with markers
-# evaluated against the interpreter that is about to resolve — and build
-# exactly what the resolver is going to pick.
-PSUTIL_REQ="$(python - "$BUILD_ROOT/pyproject.toml" <<'PYEOF'
-import sys, tomllib
-from pip._vendor.packaging.requirements import Requirement
-from pip._vendor.packaging.markers import default_environment
-
-project = tomllib.load(open(sys.argv[1], "rb"))["project"]
-pool = list(project["dependencies"])
-for extra in project.get("optional-dependencies", {}).values():
-    pool.extend(extra)
-
-env = default_environment()
-for raw in pool:
-    req = Requirement(raw)
-    if req.name.lower() != "psutil":
-        continue
-    if req.marker and not req.marker.evaluate(env):
-        continue
-    if req.url:
-        print(f"git\t{req.url}")
-    else:
-        print(f"pin\t{next(iter(req.specifier)).version}")
-    sys.exit(0)
-sys.exit(f"no psutil requirement applies to {env['sys_platform']}/py{env['python_version']}")
-PYEOF
-)" || { echo "error: could not read the applicable psutil pin from upstream pyproject.toml" >&2; exit 1; }
+# landed. ci/read-req.py evaluates the markers the way pip will and echoes
+# the requirement that actually applies.
+PSUTIL_REQ="$("$PYBIN" /workspace/ci/read-req.py "$BUILD_ROOT/pyproject.toml" psutil)" \
+  || { echo "error: could not read the applicable psutil pin from upstream pyproject.toml" >&2; exit 1; }
 PSUTIL_KIND="${PSUTIL_REQ%%$'\t'*}"
 PSUTIL_VAL="${PSUTIL_REQ#*$'\t'}"
 PSUTIL_DIR="$TMPDIR/psutil-src"
-if [ "$PSUTIL_KIND" = git ]; then
+if [ "$PSUTIL_KIND" = url ]; then
   # Source pin. `git clone` cannot take a revision, so mirror what pip does:
   # clone the repo, then fetch and check out the pinned commit. The wheel
   # version is whatever that tree declares, so it lines up with the version
@@ -192,16 +168,17 @@ if [ "$PSUTIL_KIND" = git ]; then
   # (#2891), which already does what the Termux patch did to the 7.2.2
   # release. Forcing the old patch on top half-conflicts with it.
 else
-  echo "→ vendored psutil $PSUTIL_VAL (release tarball, parsed from upstream pyproject.toml)"
+  PSUTIL_VER="${PSUTIL_VAL#==}"
+  echo "→ vendored psutil $PSUTIL_VER (release tarball, parsed from upstream pyproject.toml)"
   mkdir -p "$PSUTIL_DIR"
   curl -fsSL -o "$TMPDIR/psutil.tar.gz" \
-    "https://github.com/giampaolo/psutil/archive/refs/tags/release-$PSUTIL_VAL.tar.gz"
-  if [ "$PSUTIL_VAL" = "7.2.2" ]; then
+    "https://github.com/giampaolo/psutil/archive/refs/tags/release-$PSUTIL_VER.tar.gz"
+  if [ "$PSUTIL_VER" = "7.2.2" ]; then
     # sha256 from termux-packages/packages/python-psutil/build.sh
     echo "38f406bf21acc67e45f414b7980463b2e6e6270ba3616ffd41995d997078cbe6  $TMPDIR/psutil.tar.gz" \
       | sha256sum -c -
   else
-    echo "WARNING: no pinned sha256 for psutil $PSUTIL_VAL — proceeding on https only" >&2
+    echo "WARNING: no pinned sha256 for psutil $PSUTIL_VER — proceeding on https only" >&2
   fi
   tar -xzf "$TMPDIR/psutil.tar.gz" -C "$PSUTIL_DIR" --strip-components=1
   PSUTIL_PATCH_COMMIT="d8e0fab40f58388602048fd349cd233b3b5d0169"
@@ -216,8 +193,18 @@ pip wheel --no-deps "$PSUTIL_DIR" -w "$TMPDIR/psutil-wheel"
 # primp (DuckDuckGo search, via `ddgs`): hickory system-config panics on
 # Termux (ndk-context). Build the pinned sdist with ci/patch-primp.py applied
 # (Google DNS, documented trade-off). Source is hash-pinned.
-PRIMP_VER=2.0.1
-PRIMP_SHA256=82ba17b077bef19a189d9ec8d77ca632496cb444e0f4fa37e27e90041cf0da8f
+#
+# `ddgs` requires `primp>=1.3.1` — a RANGE, unlike almost everything else in
+# this stack — so the resolver floats to whatever primp released last. That
+# is fine for a normal install and fatal here: we ship a hand-patched primp
+# sdist at one exact version, so the moment a new primp lands, deps.txt asks
+# for a version whose wheel we never built and the bundle check fails with
+# "MISSING compatible wheel for primp==X". So we pin it ourselves, below, as
+# a direct requirement of the resolve. Bumping this means re-running
+# ci/patch-primp.py's exact-match replacements against the new sdist and
+# updating the hash.
+PRIMP_VER=2.0.2
+PRIMP_SHA256=5041dd02ad2c52bc30b3476e8d56d01db5ced663c870becc468153dd762fdd27
 PRIMP_DIR="$TMPDIR/primp-src"
 rm -rf "$PRIMP_DIR" && mkdir -p "$PRIMP_DIR"
 curl -fsSL -o "$PRIMP_DIR/primp.tar.gz" \
@@ -228,18 +215,26 @@ PRIMP_SRC="$PRIMP_DIR/primp-$PRIMP_VER"
 "$PYBIN" /workspace/ci/patch-primp.py "$PRIMP_SRC"
 pip wheel --no-deps "$PRIMP_SRC" -w "$TMPDIR/primp-wheel"
 
-# browser-harness 0.1.13 pins `pillow==12.3.0` while hermes pins
-# `Pillow==13.0.0` (its own vision-tool pin) and pins browser-harness
-# exactly, so a plain resolve is ResolutionImpossible on every platform.
-# Rewrite the wheel's pin to `pillow>=12.3.0` and re-version it to
-# 0.1.13+termux1 so it deterministically beats the PyPI original from the
-# find-links dir (PEP 440: `==0.1.13` still matches `0.1.13+termux1`, and
-# the local label sorts higher). If upstream already relaxed the pin the
-# script copies the wheel through untouched and this is a no-op.
+# browser-harness pins `pillow==12.3.0` while hermes pins `Pillow==13.0.0`
+# (its own vision-tool pin) and pins browser-harness exactly, so a plain
+# resolve is ResolutionImpossible on every platform. Rewrite the wheel's pin
+# to `pillow>=12.3.0` and re-version it to `<ver>+termux1` so it
+# deterministically beats the PyPI original from the find-links dir (PEP 440:
+# `==<ver>` still matches `<ver>+termux1`, and the local label sorts higher).
+# If upstream already relaxed the pin the script copies the wheel through
+# untouched and this is a no-op.
+#
+# The version is read from hermes, not hardcoded: a hardcoded one rots the
+# moment upstream bumps it, and the failure surfaces much later as an opaque
+# "MISSING compatible wheel" for a version we never downloaded.
+BH_REQ="$("$PYBIN" /workspace/ci/read-req.py "$BUILD_ROOT/pyproject.toml" browser-harness)" \
+  || { echo "error: could not read the applicable browser-harness pin from upstream pyproject.toml" >&2; exit 1; }
+BH_VER="${BH_REQ#*$'\t'}"
+BH_VER="${BH_VER#==}"
 BH_DIR="$TMPDIR/browser-harness-wheel"
 mkdir -p "$BH_DIR"
-pip download --no-deps "browser-harness==0.1.13" -d "$TMPDIR/bh-dl" \
-  || { echo "error: cannot download browser-harness==0.1.13" >&2; exit 1; }
+pip download --no-deps "browser-harness==$BH_VER" -d "$TMPDIR/bh-dl" \
+  || { echo "error: cannot download browser-harness==$BH_VER" >&2; exit 1; }
 "$PYBIN" /workspace/ci/patch-browser-harness.py "$TMPDIR/bh-dl"/browser_harness-*.whl "$BH_DIR"
 
 # upstream deleted constraints-termux.txt when every direct dep moved into
@@ -264,6 +259,7 @@ fi
 # requested explicitly or the bundle cannot satisfy DuckDuckGo search offline.
 "$PYBIN" -m pip install --dry-run --report "$TMPDIR/report.json" \
   "$BUILD_ROOT[termux,ddgs]" \
+  "primp==$PRIMP_VER" \
   "${CONSTRAINTS[@]}" \
   -f "$TMPDIR/psutil-wheel" \
   -f "$BH_DIR"
@@ -326,7 +322,8 @@ else
 fi
 # primp is built separately above (patched, no hickory-dns). Drop it from the
 # halves so pip does not rebuild the unpatched sdist; the patched wheel is
-# copied into the bundle afterwards, and pins.txt keeps primp==2.0.1.
+# copied into the bundle afterwards, and pins.txt keeps primp at $PRIMP_VER
+# (we pin it into the resolve precisely so this stays true).
 grep -v '^primp==' "$TMPDIR/deps.txt" > "$TMPDIR/deps-nopraw.txt"
 mv "$TMPDIR/deps-nopraw.txt" "$TMPDIR/deps-build.txt"
 split -n l/2 -d "$TMPDIR/deps-build.txt" "$TMPDIR/half-"
